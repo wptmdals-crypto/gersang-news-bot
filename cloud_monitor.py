@@ -2,7 +2,7 @@
 import hashlib
 import re
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin, urlsplit, quote
 
 NOTICE_URL = "https://www.gersang.co.kr/news/notice.gs?GSbid=1001"
 EVENT_URL = "https://www.gersang.co.kr/news/event.gs"
@@ -86,6 +86,61 @@ def make_item(kind, title, date, url):
     key = hashlib.sha256(f"{kind}|{title}|{date}".encode()).hexdigest()
     return {"id": key, "title": title, "date": date, "url": url}
 
+
+def official_image(raw, base=EVENT_URL):
+    if not raw or raw.startswith(("data:", "javascript:")):
+        return None
+    url = urljoin(base, raw.strip())
+    p = urlsplit(url)
+    host = p.hostname or ""
+    if p.scheme != "https" or not (host == "gersang.co.kr" or host.endswith(".gersang.co.kr")):
+        return None
+    if not re.search(r"\.(?:png|jpe?g|webp|gif)$", p.path, re.I):
+        return None
+    if re.search(r"(?:logo|icon|spacer|blank|loading|btn[_-]|button|no[_-]?image|placeholder)", p.path, re.I):
+        return None
+    return p._replace(path=quote(p.path, safe="/%:@!$&'()*+,;=-._~")).geturl()
+
+def event_card_image(title_node, status_node, date_node):
+    # Only accept images inside the individual event card, never from its neighboring cards.
+    for anc in title_node.ancestors():
+        if anc.tag in {"root", "html", "body"}:
+            break
+        descendants = list(anc.walk())
+        if status_node not in descendants or date_node not in descendants:
+            continue
+        statuses = [x for x in descendants if x.tag == "#text" and x.value.replace(" ", "") in {"진행중", "종료"}]
+        if len(statuses) != 1:
+            break
+        candidates = {}
+        for x in descendants:
+            raw_list = []
+            if x.tag in {"img", "source"}:
+                raw_list += [x.attrs.get(a) for a in ("data-src", "data-original", "data-lazy-src", "src")]
+                if x.attrs.get("srcset"):
+                    raw_list.append(x.attrs["srcset"].split(",")[0].strip().split()[0])
+            style = x.attrs.get("style", "")
+            raw_list += [m.group(2) for m in re.finditer(r"url\(\s*(['\"]?)([^)'\"]+)\1\s*\)", style, re.I)]
+            for raw in raw_list:
+                u = official_image(raw)
+                if not u:
+                    continue
+                width = re.sub(r"[^0-9]", "", x.attrs.get("width", ""))
+                height = re.sub(r"[^0-9]", "", x.attrs.get("height", ""))
+                if (width and int(width) < 100) or (height and int(height) < 40):
+                    continue
+                score = 5 + (4 if re.search(r"event|banner|thumb", u, re.I) else 0)
+                if width and int(width) >= 300:
+                    score += 3
+                candidates[u] = max(score, candidates.get(u, 0))
+        if candidates:
+            high = max(candidates.values())
+            best = [u for u, score in candidates.items() if score == high]
+            if len(best) == 1:
+                return best[0]
+            return None
+    return None
+
 def parse(html, kind):
     doc = Document(html)
     nodes = [n for n in doc.root.walk() if n.tag == "#text"]
@@ -132,6 +187,9 @@ def parse(html, kind):
                             url = candidates.pop()
                             break
                 item = make_item(kind, title, f"{date.group(1)} ~ {date.group(2)}", url or EVENT_URL)
+                banner = event_card_image(title_node, n, nodes[j])
+                if banner:
+                    item["image"] = banner
                 out[item["id"]] = item
                 break
     else:
@@ -175,7 +233,7 @@ def read_state():
     if not STATE.exists():
         return {}
     data = json.loads(STATE.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or any(k not in {"notice", "event", "notice_backfill", "event_backfill"} or not isinstance(v, list) or any(not isinstance(x, str) or not re.fullmatch(r"[0-9a-f]{64}", x) for x in v) for k, v in data.items()):
+    if not isinstance(data, dict) or any(k not in {"notice", "event", "notice_backfill", "event_backfill", "notice_backfill_v13", "event_backfill_v13"} or not isinstance(v, list) or any(not isinstance(x, str) or not re.fullmatch(r"[0-9a-f]{64}", x) for x in v) for k, v in data.items()):
         raise ValueError("중복 방지 기록 형식 오류. 기존 기록을 보호하기 위해 중지합니다.")
     return data
 
@@ -204,20 +262,22 @@ def discord_call(token, channel, payload=None):
             raise RuntimeError(f"Discord HTTP {e.code}") from None
     raise RuntimeError("Discord 요청 실패")
 
-def payload_for(kind, item):
-    return {
-        "embeds": [{
-            "title": item["title"][:256],
-            "url": item["url"],
-            "description": ("등록일: " if kind == "notice" else "기간: ") + item["date"],
-            "color": 0xD8AA48 if kind == "notice" else 0x37AB85,
-            "author": {"name": LABELS[kind] + " · 신규 소식"},
-            "footer": {"text": "거상 공식 홈페이지"},
-        }],
-        "allowed_mentions": {"parse": []},
-        "nonce": item["id"][:24],
-        "enforce_nonce": True,
+def payload_for(kind, item, historical=False):
+    event = kind == "event"
+    label = "이벤트" if event else "공지"
+    message = f"거상 공식 홈페이지에 등록된 {label}입니다." if historical else ("거상 공식 홈페이지에 새 이벤트가 등록되었습니다." if event else "거상 공식 홈페이지에 새 공지사항이 등록되었습니다.")
+    embed = {
+        "title": (f"[{label}] " + item["title"])[:256],
+        "url": item["url"],
+        "description": message,
+        "fields": [{"name": "이벤트 기간" if event else "등록일", "value": item["date"], "inline": False}],
+        "color": 0x37AB85 if event else 0xD8AA48,
+        "footer": {"text": "천하제일상 거상 공식 홈페이지"},
     }
+    if event and item.get("image"):
+        embed["image"] = {"url": item["image"]}
+    nonce = hashlib.sha256(("v13-backfill|" + item["id"]).encode()).hexdigest()[:24] if historical else item["id"][:24]
+    return {"embeds": [embed], "allowed_mentions": {"parse": []}, "nonce": nonce, "enforce_nonce": True}
 
 def main():
     token = os.environ.get("DISCORD_BOT_TOKEN", "").strip()
@@ -234,10 +294,12 @@ def main():
         try:
             items = fetch(kind)
             print(f"{LABELS[kind]}: {len(items)}건 확인")
+            if kind == "event":
+                print(f"이벤트 배너 주소 확인: {sum(bool(x.get('image')) for x in items)}/{len(items)}건")
             discord_call(token, channels[kind])
             if publish_existing:
                 # Explicit manual backfill; keep a per-item receipt to avoid repeat backfills.
-                marker = kind + "_backfill"
+                marker = kind + "_backfill_v13"
                 state.setdefault(kind, [])
                 state.setdefault(marker, [])
                 known = set(state[kind])
@@ -246,8 +308,7 @@ def main():
                 for item in reversed(items):
                     if item["id"] in already:
                         continue
-                    payload = payload_for(kind, item)
-                    payload["embeds"][0]["author"]["name"] = LABELS[kind] + " · 기존 소식"
+                    payload = payload_for(kind, item, historical=True)
                     discord_call(token, channels[kind], payload)
                     if item["id"] not in known:
                         state[kind].append(item["id"])
