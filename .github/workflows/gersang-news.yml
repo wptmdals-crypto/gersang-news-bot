@@ -35,12 +35,16 @@ jobs:
           SEND_TEST: ${{ inputs.send_test }}
         shell: bash
         run: |
-          python3 - <<'PYCODE'
-          """Public Gersang list-page parser. No login or game automation."""
-          import hashlib
-          import re
-          from html.parser import HTMLParser
-          from urllib.parse import urljoin, urlsplit
-
-          NOTICE_URL = "https://www.gersang.co.kr/news/notice.gs?GSbid=1001"
-          EVENT_URL = "https://www.gersang.co.kr/news/event.gs"
+          python3 -m py_compile cloud_monitor.py
+          python3 -u cloud_monitor.py
+      - name: Save deduplication state
+        if: always()
+        shell: bash
+        run: |
+          if [ -f posted.json ] && [ -n "$(git status --porcelain -- posted.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add -- posted.json
+            git commit -m "Update notification history"
+            git push origin HEAD:main
+          fi
